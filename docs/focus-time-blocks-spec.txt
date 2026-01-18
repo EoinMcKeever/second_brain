@@ -1,0 +1,425 @@
+================================================================================
+FOCUS TIME BLOCKS - TECHNICAL SPECIFICATION
+================================================================================
+
+OVERVIEW
+--------
+Add "Focus Time Blocks" to the calendar that visually display scheduled focus
+periods (e.g., "Deep Work 9-11am"). When clicked, blocks show suggested tasks
+that match the block's criteria.
+
+KEY DESIGN DECISION
+-------------------
+Use existing SchedulingRule with TimeBlockRuleConfig (no new database tables).
+The scheduling_rules table already has 'time_block' rule type with all required
+configuration. We generate block "instances" for calendar display based on rules.
+
+================================================================================
+DATA MODEL
+================================================================================
+
+EXISTING (no changes needed):
+-----------------------------
+TimeBlockRuleConfig in types/models.ts:
+
+  interface TimeBlockRuleConfig {
+    type: 'time_block';
+    taskTypes: TaskType[];  // Task types allowed in this block
+    startTime: string;      // HH:MM
+    endTime: string;        // HH:MM
+    days: number[];         // [0-6] where 0=Sunday
+  }
+
+NEW INTERFACES (add to types/models.ts):
+----------------------------------------
+
+// Computed type for calendar display
+interface FocusTimeBlock {
+  id: string;                 // Composite: timeblock-${ruleId}-${dateYYYYMMDD}
+  ruleId: string;             // Reference to SchedulingRule
+  ruleName: string;           // Display name from rule
+  taskTypes: TaskType[];      // Allowed task types
+  date: Date;                 // Specific date this block applies to
+  startTime: Date;            // Full datetime for display
+  endTime: Date;              // Full datetime for display
+  color: string;              // From primary taskType
+  icon: string;               // From primary taskType
+}
+
+// For modal task suggestions
+interface SuggestedTask {
+  task: Task;
+  matchScore: number;         // 0-100 priority ranking
+  matchReasons: string[];     // e.g., ["Matches task type", "Due soon"]
+}
+
+================================================================================
+FILES TO CREATE
+================================================================================
+
+1. /constants/TaskTypeVisuals.ts
+--------------------------------
+Color and icon mapping for task types. Extract from existing code in
+app/routines/index.tsx TASK_TYPE_OPTIONS:
+
+export const TASK_TYPE_VISUALS: Record<TaskType, { color: string; icon: string }> = {
+  general:        { color: '#6B8EC9', icon: 'tasks' },
+  non_negotiable: { color: '#D97066', icon: 'exclamation-circle' },
+  exercise:       { color: '#E74C3C', icon: 'heartbeat' },
+  deep_work:      { color: '#9B59B6', icon: 'brain' },
+  shallow_work:   { color: '#3498DB', icon: 'envelope' },
+  hobby:          { color: '#2ECC71', icon: 'gamepad' },
+  social:         { color: '#F39C12', icon: 'users' },
+  rest:           { color: '#1ABC9C', icon: 'bed' },
+  cleaning:       { color: '#95A5A6', icon: 'home' },
+  commute:        { color: '#34495E', icon: 'car' },
+  custom:         { color: '#7F8C8D', icon: 'tag' },
+};
+
+
+2. /services/focusTimeBlocks.ts
+-------------------------------
+Core logic for generating time blocks and matching tasks.
+
+FUNCTIONS:
+
+a) generateTimeBlocksForDateRange(
+     rules: SchedulingRule[],
+     startDate: Date,
+     endDate: Date
+   ): FocusTimeBlock[]
+
+   Logic:
+   - Filter rules where ruleType === 'time_block' and isActive
+   - For each day from startDate to endDate:
+     - For each rule:
+       - Check if day of week is in rule.config.days
+       - If yes, create FocusTimeBlock with:
+         - id: `timeblock-${rule.id}-${formatDate(day)}`
+         - Parse rule.config.startTime/endTime into full Date objects
+         - Get color/icon from primary taskType (first in taskTypes array)
+   - Return all generated blocks
+
+
+b) getTasksForTimeBlock(
+     block: FocusTimeBlock,
+     allTasks: Task[]
+   ): SuggestedTask[]
+
+   Logic:
+   - Filter tasks where status === 'todo'
+   - For each task, calculate matchScore using calculateMatchScore()
+   - Filter tasks with score > 0
+   - Sort by matchScore descending
+   - Return top 10
+
+
+c) calculateMatchScore(
+     task: Task,
+     block: FocusTimeBlock,
+     now: Date
+   ): { score: number; reasons: string[] }
+
+   SCORING TABLE:
+   +-------------------------------+--------+----------------------------------+
+   | Criterion                     | Points | Logic                            |
+   +-------------------------------+--------+----------------------------------+
+   | Task type match               | +40    | task.taskType in block.taskTypes |
+   | Time of day preference match  | +20    | task.timeOfDayPreference matches |
+   | Due within 24 hours           | +20    | task.dueDate within 24h of now   |
+   | Due within 48 hours           | +15    | task.dueDate within 48h of now   |
+   | High priority (1-2)           | +10    | task.priority <= 2               |
+   | Medium priority (3)           | +5     | task.priority === 3              |
+   | Location compatible           | +10    | task.locationId null or matches  |
+   | Not already scheduled         | +5     | task.scheduledStart is null      |
+   +-------------------------------+--------+----------------------------------+
+
+   Time of day preference matching:
+   - Block 6am-12pm  -> matches 'morning'
+   - Block 12pm-6pm  -> matches 'afternoon'
+   - Block 6pm-10pm  -> matches 'evening'
+   - Block 10pm-6am  -> matches 'night'
+   - 'any' always gets partial points (+10)
+
+   Return score=0 if task.taskType NOT in block.taskTypes (required match)
+
+
+3. /components/ui/FocusBlockModal.tsx
+-------------------------------------
+Modal shown when clicking a time block.
+
+Props:
+  visible: boolean
+  block: FocusTimeBlock | null
+  onClose: () => void
+  tasks: Task[]              // All tasks (will be filtered internally)
+
+UI Structure:
++--------------------------------------------+
+| [X]                                        |  <- Close button top right
+| {icon} {block.ruleName}                    |  <- Header with task type icon
+| {formatTime(startTime)} - {formatTime(endTime)} |
+|---------------------------------------------|
+| SUGGESTED TASKS ({count})                  |
+|---------------------------------------------|
+| [checkbox] Task title here            [P1] |
+|   Matches: deep_work, due soon             |
+|   [Start Now]  [Schedule]                  |
+|---------------------------------------------|
+| [checkbox] Another task               [P2] |
+|   Matches: deep_work                       |
+|   [Start Now]  [Schedule]                  |
+|---------------------------------------------|
+|                                            |
+| [View All Tasks]     [Edit Block Rule]     |
++--------------------------------------------+
+
+Actions:
+- Start Now: Set task.scheduledStart = now, task.scheduledEnd = now + duration
+- Schedule: Navigate to task edit with time picker
+- View All Tasks: Navigate to todo tab
+- Edit Block Rule: Navigate to /scheduling/${block.ruleId}
+
+
+================================================================================
+FILES TO MODIFY
+================================================================================
+
+1. /app/(tabs)/calendar.tsx
+---------------------------
+
+a) Update CalendarItem interface (around line 25):
+
+   interface CalendarItem {
+     id: string;
+     type: 'task' | 'event' | 'routine' | 'timeblock';  // ADD timeblock
+     title: string;
+     startTime: Date;
+     endTime?: Date;
+     sectionId: string;
+     priority?: number;
+     isScheduled: boolean;
+     isRoutine?: boolean;
+     // NEW fields for time blocks:
+     isTimeBlock?: boolean;
+     taskTypes?: TaskType[];
+     ruleId?: string;
+   }
+
+
+b) Add imports:
+
+   import { useSchedulingRulesStore } from '@/stores/useSchedulingRulesStore';
+   import { generateTimeBlocksForDateRange, getTasksForTimeBlock } from '@/services/focusTimeBlocks';
+   import { TASK_TYPE_VISUALS } from '@/constants/TaskTypeVisuals';
+   import FocusBlockModal from '@/components/ui/FocusBlockModal';
+
+
+c) Add state for modal:
+
+   const [selectedBlock, setSelectedBlock] = useState<CalendarItem | null>(null);
+   const [showBlockModal, setShowBlockModal] = useState(false);
+
+
+d) Add store hook:
+
+   const { rules, loadRules, getRulesByType } = useSchedulingRulesStore();
+
+
+e) Update useEffect to load rules:
+
+   useEffect(() => {
+     loadSections();
+     loadRoutines();
+     loadRules();  // ADD
+   }, []);
+
+
+f) Update loadItems() - after existing calendar item generation:
+
+   // Generate time blocks from rules
+   const timeBlockRules = getRulesByType('time_block').filter(r => r.isActive);
+   const focusBlocks = generateTimeBlocksForDateRange(timeBlockRules, start, end);
+
+   const timeBlockItems: CalendarItem[] = focusBlocks.map(block => ({
+     id: block.id,
+     type: 'timeblock',
+     title: block.ruleName,
+     startTime: block.startTime,
+     endTime: block.endTime,
+     sectionId: 'timeblock',
+     isScheduled: false,
+     isTimeBlock: true,
+     taskTypes: block.taskTypes,
+     ruleId: block.ruleId,
+   }));
+
+   setItems([...calendarItems, ...timeBlockItems]);
+
+
+g) Update renderTimelineView() item rendering:
+
+   When rendering items, check if item.isTimeBlock:
+
+   - If timeblock:
+     - Render with: opacity: 0.2, borderStyle: 'dashed', zIndex: 1
+     - OnPress: setSelectedBlock(item); setShowBlockModal(true);
+
+   - If not timeblock:
+     - Keep existing rendering with zIndex: 2
+     - Existing onPress navigation
+
+
+h) Add modal to JSX (before closing ScrollView):
+
+   <FocusBlockModal
+     visible={showBlockModal}
+     block={selectedBlock}
+     onClose={() => {
+       setShowBlockModal(false);
+       setSelectedBlock(null);
+     }}
+     tasks={tasks}  // from useTasksStore
+   />
+
+
+2. /stores/useTasksStore.ts
+---------------------------
+
+Add helper method to get unscheduled todo tasks:
+
+getUnscheduledTodoTasks: () => {
+  return get().tasks.filter(t =>
+    t.status === 'todo' &&
+    !t.isArchived &&
+    !t.scheduledStart
+  );
+}
+
+
+================================================================================
+VISUAL DESIGN
+================================================================================
+
+Time Block Appearance (in calendar grid):
+-----------------------------------------
+- Background: TASK_TYPE_VISUALS[primaryTaskType].color + '20' (20% opacity)
+- Border: 2px dashed TASK_TYPE_VISUALS[primaryTaskType].color + '60'
+- Border radius: small (same as other items)
+- Icon: Small icon in corner for task type
+- Text: Block name in muted color
+- Position: Same hour-based positioning as tasks
+- Z-index: 1 (tasks/events/routines get z-index: 2)
+
+Example styles:
+{
+  backgroundColor: color + '20',
+  borderWidth: 2,
+  borderStyle: 'dashed',
+  borderColor: color + '60',
+  zIndex: 1,
+  position: 'absolute',
+}
+
+Color reference:
+- deep_work:      #9B59B6 (purple)
+- exercise:       #E74C3C (red)
+- social:         #F39C12 (orange)
+- rest:           #1ABC9C (teal)
+- shallow_work:   #3498DB (blue)
+- cleaning:       #95A5A6 (gray)
+- general:        #6B8EC9 (slate blue)
+
+
+================================================================================
+IMPLEMENTATION ORDER
+================================================================================
+
+1. Create /constants/TaskTypeVisuals.ts
+   - Extract color/icon mapping
+
+2. Create /services/focusTimeBlocks.ts
+   - generateTimeBlocksForDateRange()
+   - getTasksForTimeBlock()
+   - calculateMatchScore()
+
+3. Add interfaces to /types/models.ts
+   - FocusTimeBlock
+   - SuggestedTask
+
+4. Create /components/ui/FocusBlockModal.tsx
+   - Modal layout
+   - Suggested task list
+   - Action buttons
+
+5. Update /app/(tabs)/calendar.tsx
+   - Add timeblock type to CalendarItem
+   - Import new dependencies
+   - Add modal state
+   - Update loadItems() to include time blocks
+   - Update rendering with distinct time block style
+   - Add modal component
+   - Handle time block press
+
+6. Update /stores/useTasksStore.ts
+   - Add getUnscheduledTodoTasks() helper
+
+
+================================================================================
+TESTING VERIFICATION
+================================================================================
+
+1. Create a time block rule via /scheduling/new:
+   - Name: "Deep Work"
+   - Type: time_block
+   - Config: startTime: "09:00", endTime: "11:00"
+   - Days: [1,2,3,4,5] (Mon-Fri)
+   - taskTypes: ['deep_work']
+
+2. Create several tasks with taskType: 'deep_work'
+   - One due tomorrow
+   - One due next week
+   - One with high priority
+
+3. Open calendar in day view
+   - Verify time block appears as dashed background container
+
+4. Click time block
+   - Modal should open
+   - Tasks should appear sorted by match score
+   - Due-soon task should rank higher
+
+5. Test "Start Now" button
+   - Task should get scheduledStart = current time
+   - Task should appear as scheduled item on calendar
+
+6. Test week view
+   - Time block should appear on all weekdays
+
+7. Verify z-index
+   - If a scheduled task overlaps with time block, task renders on top
+
+
+================================================================================
+EDGE CASES
+================================================================================
+
+1. No matching tasks
+   - Show empty state: "No tasks match this time block"
+   - Suggest: "Create tasks with matching types"
+
+2. Overlapping time blocks
+   - Both render (might overlap visually)
+   - Each clickable independently
+
+3. Time block spans midnight (rare)
+   - Split into two blocks (before/after midnight)
+   - Or limit to single-day blocks in v1
+
+4. No time block rules defined
+   - Calendar works as before (no blocks shown)
+
+5. All tasks completed
+   - Modal shows: "All matching tasks completed!"
+
+================================================================================
